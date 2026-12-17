@@ -5,15 +5,18 @@
 #
 #   Actions > Release LabelPilot Server > Run workflow (version, refs)
 #     test     Linux: Rust tests of server, updater, lpcore, release tool; panel tests
-#     build    Windows: panel, programs, notices, an UNSIGNED stage (no key in this job)
-#     release  waits for approval; Windows: signs the stage with the integrity key, builds
-#              the installer and the .lpupdate, boot test, publishes release v<version>
-#              with program-hashes.json (the SHA-256 of the server program it ships)
+#     build    Windows: panel, LabelPilot Admin (the panel as a program on a PC), programs,
+#              notices, an UNSIGNED stage (no key in this job)
+#     release  waits for approval; Windows: signs LabelPilot Admin with the updater key, signs
+#              the stage with the integrity key, builds the installer and the .lpupdate, boot
+#              test, publishes release v<version> with program-hashes.json (the SHA-256 of the
+#              server program it ships)
 #
 # Sources are private (infra, server-src, admin-src, and labelpilot-protocol, which cargo fetches
 # for the server) and read with RELEASE_PAT. The signing key
-# (LABELPILOT_INTEGRITY_PRIVATE_KEY) is a secret of the "release" environment only, so no job
-# sees it before the approval, and the jobs that run third-party build code never see it.
+# (LABELPILOT_INTEGRITY_PRIVATE_KEY) and the updater key LabelPilot Admin trusts
+# (TAURI_SIGNING_PRIVATE_KEY, the station's) are secrets of the "release" environment only, so no
+# job sees them before the approval, and the jobs that run third-party build code never see them.
 # One-time setup: infra native/ci/SETUP.md.
 name: Release LabelPilot Server
 
@@ -49,6 +52,8 @@ concurrency:
 
 env:
   VERSION: ${{ inputs.version }}
+  # The Tauri CLI that builds LabelPilot Admin: the version of the tauri crate in its Cargo.lock.
+  TAURI_CLI: "2.13.1"
 
 jobs:
   test:
@@ -99,6 +104,7 @@ jobs:
           cargo test --locked --manifest-path updater/Cargo.toml
           cargo test --locked --manifest-path native/license-guard/Cargo.toml
           cargo test --locked --manifest-path native/release-tool/Cargo.toml
+          cargo test --locked --manifest-path native/release-signer/Cargo.toml
       - name: Panel tests
         working-directory: ws/frontend
         run: |
@@ -111,6 +117,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       infra_sha: ${{ steps.sources.outputs.infra_sha }}
+      admin_pubkey: ${{ steps.admin.outputs.admin_pubkey }}
     steps:
       # Full history of infra: build.ps1 checks that native/license-guard is the lpcore the
       # server pins.
@@ -161,12 +168,38 @@ jobs:
         env:
           RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
         run: git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/".insteadOf "https://github.com/"
+      # LabelPilot Admin, the panel as a program on a PC (admin-src desktop/): its installer goes
+      # into the panel's public\desktop\, the panel's build carries it to frontend_dist\desktop\,
+      # the server's installer sets it up on the server and the server hands it to other PCs.
+      # Built without updater artifacts (they need the key); the release job signs it.
+      - name: Build LabelPilot Admin (unsigned)
+        id: admin
+        shell: pwsh
+        working-directory: ws/frontend/desktop
+        run: |
+          $conf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $pubkey = "$($conf.plugins.updater.pubkey)".Trim()
+          if (-not $pubkey) { throw 'desktop/src-tauri/tauri.conf.json has no plugins.updater.pubkey' }
+          $unsigned = Join-Path $env:RUNNER_TEMP 'admin-unsigned.json'
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -LiteralPath $unsigned -Encoding utf8NoBOM
+          npx --yes "@tauri-apps/cli@$env:TAURI_CLI" build --bundles nsis --config $unsigned
+          if ($LASTEXITCODE -ne 0) { throw 'tauri build of LabelPilot Admin failed' }
+          $setups = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*_x64-setup.exe')
+          if ($setups.Count -ne 1) { throw "expected one LabelPilot Admin installer, found $($setups.Count)" }
+          $out = '../public/desktop'
+          Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item -LiteralPath $setups[0].FullName -Destination $out
+          "admin_pubkey=$pubkey" >> $env:GITHUB_OUTPUT
+          "LabelPilot Admin: ``$($setups[0].Name)``" >> $env:GITHUB_STEP_SUMMARY
       - name: Build the stage
         shell: pwsh
         working-directory: ws
         run: |
           pwsh -NoProfile -File native/build.ps1 -OutDir "$env:RUNNER_TEMP\stage" -NoSign
           if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
+          $admin = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\stage\app\frontend_dist\desktop" -Filter '*_x64-setup.exe' -ErrorAction SilentlyContinue)
+          if ($admin.Count -ne 1) { throw 'the stage has no LabelPilot Admin installer in app\frontend_dist\desktop' }
       - uses: actions/upload-artifact@v4
         with:
           name: stage
@@ -216,12 +249,56 @@ jobs:
         with:
           name: stage
           path: ${{ runner.temp }}/stage
-      # Built before the key is at hand: their build scripts never run next to it.
-      - name: Build the release tool and the guard
+      # Built before the keys are at hand: their build scripts never run next to them.
+      - name: Build the release tool, the guard and the updater signer
         working-directory: ws
         run: |
           cargo build --release --locked --manifest-path native/release-tool/Cargo.toml
           cargo build --release --locked --manifest-path native/license-guard/Cargo.toml
+          cargo build --release --locked --manifest-path native/release-signer/Cargo.toml
+      # LabelPilot Admin's installer, signed with the station's updater key (the program installs
+      # only updates signed with it), and latest.json, the manifest the server hands to the
+      # program on PCs (GET /api/v1/desktop/update/). Both go into the stage before the integrity
+      # signing, so the release's manifests cover them. Only the signer built above sees the key;
+      # it refuses a key whose public half is not the one in the program's tauri.conf.json.
+      - name: Sign LabelPilot Admin
+        shell: pwsh
+        working-directory: ws
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ADMIN_PUBKEY: ${{ needs.build.outputs.admin_pubkey }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw 'the job got no TAURI_SIGNING_PRIVATE_KEY: add the content of labelpilot-updater.key (the station updater key) as a secret of the release environment (Settings > Environments > release)'
+          }
+          if (-not $env:ADMIN_PUBKEY) { throw 'the build job passed no public key of LabelPilot Admin' }
+          $desktop = Join-Path $env:RUNNER_TEMP 'stage\app\frontend_dist\desktop'
+          $setups = @(Get-ChildItem -LiteralPath $desktop -Filter '*_x64-setup.exe')
+          if ($setups.Count -ne 1) { throw "frontend_dist\desktop holds $($setups.Count) LabelPilot Admin installers, not one" }
+          $setup = $setups[0]
+          if ($setup.Name -notmatch '_(\d+\.\d+\.\d+)_x64-setup\.exe$') { throw "no version in $($setup.Name)" }
+          $version = $Matches[1]
+          $signer = 'native\release-signer\target\release\labelpilot-release-signer.exe'
+          & $signer sign --public-key $env:ADMIN_PUBKEY $setup.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'signing LabelPilot Admin failed' }
+          & $signer verify --public-key $env:ADMIN_PUBKEY $setup.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'the signature of LabelPilot Admin does not verify' }
+          $sig = "$($setup.FullName).sig"
+          $manifest = [ordered]@{
+            version   = $version
+            notes     = ''
+            pub_date  = [DateTimeOffset]::UtcNow.ToString('o')
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = (Get-Content -LiteralPath $sig -Raw).Trim()
+                url       = $setup.Name
+              }
+            }
+          }
+          [IO.File]::WriteAllText((Join-Path $desktop 'latest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+          Remove-Item -LiteralPath $sig
+          "LabelPilot Admin $version signed for the updater" >> $env:GITHUB_STEP_SUMMARY
       - name: Sign, installer, update package
         shell: pwsh
         working-directory: ws
