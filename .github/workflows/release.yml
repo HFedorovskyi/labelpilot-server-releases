@@ -181,7 +181,24 @@ jobs:
     environment: release
     permissions:
       contents: write
+      actions: read
     steps:
+      # The key comes only after the owner's approval of this run. Should the environment
+      # lose its required reviewer (or GitHub create it bare), this stops before any step
+      # gets the key.
+      - name: Approved by the owner
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          $approvers = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/approvals" `
+            --jq '[.[] | select(.state == "approved") | select(any(.environments[]; .name == "release")) | .user.login] | join(",")'
+          if ($LASTEXITCODE -ne 0) { throw "cannot read the approvals of this run" }
+          if (($approvers -split ',') -notcontains $env:OWNER) {
+            throw "not approved by $env:OWNER: the release environment needs $env:OWNER as required reviewer (Settings > Environments > release)"
+          }
+          Write-Host "Approved by $approvers"
       # Exactly the infra commit the stage was built from; nothing of the panel or the server
       # is built here, so no third-party build code runs next to the key.
       - uses: actions/checkout@v4
@@ -210,8 +227,11 @@ jobs:
         env:
           LABELPILOT_INTEGRITY_PRIVATE_KEY: ${{ secrets.LABELPILOT_INTEGRITY_PRIVATE_KEY }}
         run: |
-          if ($env:LABELPILOT_INTEGRITY_PRIVATE_KEY -notmatch '^[0-9a-fA-F]{64}$') {
-            throw 'the release environment has no LABELPILOT_INTEGRITY_PRIVATE_KEY (64 hex)'
+          if (-not $env:LABELPILOT_INTEGRITY_PRIVATE_KEY) {
+            throw 'the job got no LABELPILOT_INTEGRITY_PRIVATE_KEY: add it as a secret of the release environment (Settings > Environments > release)'
+          }
+          if ($env:LABELPILOT_INTEGRITY_PRIVATE_KEY.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'LABELPILOT_INTEGRITY_PRIVATE_KEY is not 64 hex characters (the content of integrity-ed25519.key)'
           }
           pwsh -NoProfile -File native/build-release.ps1 -FromStage "$env:RUNNER_TEMP\stage"
           if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 failed" }
