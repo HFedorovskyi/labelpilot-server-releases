@@ -196,7 +196,7 @@ jobs:
             --jq '[.[] | select(.state == "approved") | select(any(.environments[]; .name == "release")) | .user.login] | join(",")'
           if ($LASTEXITCODE -ne 0) { throw "cannot read the approvals of this run" }
           if (($approvers -split ',') -notcontains $env:OWNER) {
-            throw "not approved by $env:OWNER: the release environment needs $env:OWNER as required reviewer (Settings > Environments > release)"
+            throw "this run waited for nobody's approval: add ${env:OWNER} as required reviewer of the release environment (Settings > Environments > release > Required reviewers > Save protection rules)"
           }
           Write-Host "Approved by $approvers"
       # Exactly the infra commit the stage was built from; nothing of the panel or the server
