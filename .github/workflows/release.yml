@@ -8,6 +8,7 @@
 #     build    Windows: panel, programs, notices, an UNSIGNED stage (no key in this job)
 #     release  waits for approval; Windows: signs the stage with the integrity key, builds
 #              the installer and the .lpupdate, boot test, publishes release v<version>
+#              with program-hashes.json (the SHA-256 of the server program it ships)
 #
 # Sources are private (infra, server-src, admin-src, and labelpilot-protocol, which cargo fetches
 # for the server) and read with RELEASE_PAT. The signing key
@@ -221,12 +222,33 @@ jobs:
         run: |
           pwsh -NoProfile -File native/release-tests/boot-test.ps1 -Package "releases/LabelPilot-Update-$env:VERSION.lpupdate"
           if ($LASTEXITCODE -ne 0) { throw "boot test failed" }
+      # The vendor's sales service reads this file from the release (licence-alerts, hourly)
+      # and compares it with the hash every server reports of its own program: a server
+      # running a program that no release of its version contains raises an alert there.
+      # Signing adds manifests beside the programs and never changes them, so the stage's
+      # file is the one in the installer and in the .lpupdate.
+      - name: Program hashes
+        shell: pwsh
+        working-directory: ws
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'stage\app\backend\bin\labelpilot-server.exe'
+          $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $doc = [ordered]@{
+            kind    = 'labelpilot-program-hashes-v1'
+            product = 'server'
+            version = $env:VERSION
+            files   = [ordered]@{ 'labelpilot-server.exe' = $sha }
+          }
+          $doc | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath 'releases/program-hashes.json' -Encoding utf8NoBOM
+          Get-Content 'releases/program-hashes.json'
+          "labelpilot-server.exe $env:VERSION SHA-256: ``$sha``" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: labelpilot-server-${{ inputs.version }}
           path: |
             ws/releases/LabelPilotServer-Setup-*.exe
             ws/releases/LabelPilot-Update-*.lpupdate
+            ws/releases/program-hashes.json
           retention-days: 7
           if-no-files-found: error
       - name: Publish release v${{ inputs.version }}
@@ -244,5 +266,6 @@ jobs:
           $body = Join-Path $env:RUNNER_TEMP 'notes.md'
           ($lines | Select-Object -Skip 1) -join "`n" | Set-Content -Path $body -Encoding utf8NoBOM
           gh release create $tag --repo $env:GITHUB_REPOSITORY --target main --title "$tag - $summary" --notes-file $body `
-            "releases/LabelPilotServer-Setup-$env:VERSION.exe" "releases/LabelPilot-Update-$env:VERSION.lpupdate"
+            "releases/LabelPilotServer-Setup-$env:VERSION.exe" "releases/LabelPilot-Update-$env:VERSION.lpupdate" `
+            "releases/program-hashes.json"
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
