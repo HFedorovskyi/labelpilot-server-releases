@@ -1,0 +1,247 @@
+# Release of LabelPilot Server: build, test, sign, publish here.
+#
+# Runs in this public repository because only here GitHub lets a run wait for the owner's
+# approval ("release" environment, required reviewer) before it gets the signing key.
+#
+#   Actions > Release LabelPilot Server > Run workflow (version, refs)
+#     test     Linux: Rust tests of server, updater, lpcore, release tool; panel tests
+#     build    Windows: panel, programs, notices, an UNSIGNED stage (no key in this job)
+#     release  waits for approval; Windows: signs the stage with the integrity key, builds
+#              the installer and the .lpupdate, boot test, publishes release v<version>
+#
+# Sources are private (infra, server-src, admin-src) and read with RELEASE_PAT. The signing key
+# (LABELPILOT_INTEGRITY_PRIVATE_KEY) is a secret of the "release" environment only, so no job
+# sees it before the approval, and the jobs that run third-party build code never see it.
+# One-time setup: infra native/ci/SETUP.md.
+name: Release LabelPilot Server
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (VERSION in infra and server-src), e.g. 1.19.0"
+        required: true
+      server_ref:
+        description: "labelpilot-server-src branch or tag"
+        default: "release/1.1.0"
+        required: true
+      panel_ref:
+        description: "labelpilot-admin-src branch or tag"
+        default: "main"
+        required: true
+      infra_ref:
+        description: "LabelPilotServer-infra branch or tag"
+        default: "main"
+        required: true
+      publish:
+        description: "Publish release v<version> here after signing (off: signed files as a run artifact only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Version format
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like 1.19.0"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/LabelPilotServer-infra
+          ref: ${{ inputs.infra_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-server-src
+          ref: ${{ inputs.server_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws/backend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-admin-src
+          ref: ${{ inputs.panel_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws/frontend
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ws/frontend/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The server fetches lpcore from the private infra repository with the git command line.
+      - name: Git credentials for cargo
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+        run: git config --global url."https://x-access-token:${RELEASE_PAT}@github.com/".insteadOf "https://github.com/"
+      - name: Rust tests
+        working-directory: ws
+        run: |
+          cargo test --locked --manifest-path backend/rust/Cargo.toml
+          cargo test --locked --manifest-path updater/Cargo.toml
+          cargo test --locked --manifest-path native/license-guard/Cargo.toml
+          cargo test --locked --manifest-path native/release-tool/Cargo.toml
+      - name: Panel tests
+        working-directory: ws/frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+  build:
+    name: Build (unsigned)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    outputs:
+      infra_sha: ${{ steps.sources.outputs.infra_sha }}
+    steps:
+      # Full history of infra: build.ps1 checks that native/license-guard is the lpcore the
+      # server pins.
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/LabelPilotServer-infra
+          ref: ${{ inputs.infra_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-server-src
+          ref: ${{ inputs.server_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws/backend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-admin-src
+          ref: ${{ inputs.panel_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws/frontend
+          persist-credentials: false
+      - name: Versions and release notes
+        id: sources
+        shell: pwsh
+        working-directory: ws
+        run: |
+          foreach ($file in @('VERSION', 'backend/VERSION')) {
+            $got = (Get-Content $file -Raw).Trim()
+            if ($got -ne $env:VERSION) { throw "$file is $got, not $env:VERSION: bump it first" }
+          }
+          $notes = "release-notes/$env:VERSION.md"
+          if (-not (Test-Path $notes)) { throw "infra has no $notes (what is new, shown in the update banner)" }
+          if ((Get-Content $notes -TotalCount 1) -notmatch '^# \S') { throw "$notes must start with '# <one-line summary>'" }
+          "infra_sha=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ws/frontend/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Git credentials for cargo
+        shell: pwsh
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+        run: git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/".insteadOf "https://github.com/"
+      - name: Build the stage
+        shell: pwsh
+        working-directory: ws
+        run: |
+          pwsh -NoProfile -File native/build.ps1 -OutDir "$env:RUNNER_TEMP\stage" -NoSign
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Sign and publish
+    needs: [test, build]
+    runs-on: windows-2022
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      # Exactly the infra commit the stage was built from; nothing of the panel or the server
+      # is built here, so no third-party build code runs next to the key.
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/LabelPilotServer-infra
+          ref: ${{ needs.build.outputs.infra_sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage
+      # Built before the key is at hand: their build scripts never run next to it.
+      - name: Build the release tool and the guard
+        working-directory: ws
+        run: |
+          cargo build --release --locked --manifest-path native/release-tool/Cargo.toml
+          cargo build --release --locked --manifest-path native/license-guard/Cargo.toml
+      - name: Sign, installer, update package
+        shell: pwsh
+        working-directory: ws
+        env:
+          LABELPILOT_INTEGRITY_PRIVATE_KEY: ${{ secrets.LABELPILOT_INTEGRITY_PRIVATE_KEY }}
+        run: |
+          if ($env:LABELPILOT_INTEGRITY_PRIVATE_KEY -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'the release environment has no LABELPILOT_INTEGRITY_PRIVATE_KEY (64 hex)'
+          }
+          pwsh -NoProfile -File native/build-release.ps1 -FromStage "$env:RUNNER_TEMP\stage"
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 failed" }
+      - name: Boot test
+        shell: pwsh
+        working-directory: ws
+        run: |
+          pwsh -NoProfile -File native/release-tests/boot-test.ps1 -Package "releases/LabelPilot-Update-$env:VERSION.lpupdate"
+          if ($LASTEXITCODE -ne 0) { throw "boot test failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labelpilot-server-${{ inputs.version }}
+          path: |
+            ws/releases/LabelPilotServer-Setup-*.exe
+            ws/releases/LabelPilot-Update-*.lpupdate
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish release v${{ inputs.version }}
+        if: inputs.publish
+        shell: pwsh
+        working-directory: ws
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw "release $tag is already published: a new version needs a new number" }
+          $lines = Get-Content "release-notes/$env:VERSION.md" -Encoding utf8
+          $summary = $lines[0].Substring(2).Trim()
+          $body = Join-Path $env:RUNNER_TEMP 'notes.md'
+          ($lines | Select-Object -Skip 1) -join "`n" | Set-Content -Path $body -Encoding utf8NoBOM
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --target main --title "$tag - $summary" --notes-file $body `
+            "releases/LabelPilotServer-Setup-$env:VERSION.exe" "releases/LabelPilot-Update-$env:VERSION.lpupdate"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
