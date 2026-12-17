@@ -9,7 +9,8 @@
 #     release  waits for approval; Windows: signs the stage with the integrity key, builds
 #              the installer and the .lpupdate, boot test, publishes release v<version>
 #
-# Sources are private (infra, server-src, admin-src) and read with RELEASE_PAT. The signing key
+# Sources are private (infra, server-src, admin-src, and labelpilot-protocol, which cargo fetches
+# for the server) and read with RELEASE_PAT. The signing key
 # (LABELPILOT_INTEGRITY_PRIVATE_KEY) is a secret of the "release" environment only, so no job
 # sees it before the approval, and the jobs that run third-party build code never see it.
 # One-time setup: infra native/ci/SETUP.md.
@@ -26,8 +27,8 @@ on:
         default: "release/1.1.0"
         required: true
       panel_ref:
-        description: "labelpilot-admin-src branch or tag"
-        default: "main"
+        description: "labelpilot-admin-src branch or tag (its main is the old panel 1.0.3 of February)"
+        default: "release/1.1.0"
         required: true
       infra_ref:
         description: "LabelPilotServer-infra branch or tag"
