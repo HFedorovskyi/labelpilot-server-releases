@@ -150,7 +150,7 @@ jobs:
         run: |
           foreach ($file in @('VERSION', 'backend/VERSION')) {
             $got = (Get-Content $file -Raw).Trim()
-            if ($got -ne $env:VERSION) { throw "$file is $got, not $env:VERSION: bump it first" }
+            if ($got -ne $env:VERSION) { throw "$file is $got, not ${env:VERSION}: bump it first" }
           }
           $notes = "release-notes/$env:VERSION.md"
           if (-not (Test-Path $notes)) { throw "infra has no $notes (what is new, shown in the update banner)" }
