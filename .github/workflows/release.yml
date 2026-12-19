@@ -9,8 +9,9 @@
 #              notices, an UNSIGNED stage (no key in this job)
 #     release  waits for approval; Windows: signs LabelPilot Admin with the updater key, signs
 #              the stage with the integrity key, builds the installer and the .lpupdate, boot
-#              test, publishes release v<version> with program-hashes.json (the SHA-256 of the
-#              server program it ships)
+#              test, package check by this updater and the previous release's, publishes
+#              release v<version> with program-hashes.json (the SHA-256 of the server program
+#              it ships)
 #
 # Sources are private (infra, server-src, admin-src, and labelpilot-protocol, which cargo fetches
 # for the server) and read with RELEASE_PAT. The signing key
@@ -319,6 +320,53 @@ jobs:
         run: |
           pwsh -NoProfile -File native/release-tests/boot-test.ps1 -Package "releases/LabelPilot-Update-$env:VERSION.lpupdate"
           if ($LASTEXITCODE -ne 0) { throw "boot test failed" }
+      # The package as servers will take it: the updater of this release checks it, and so does
+      # the updater of the latest published release, the one that will install it on the
+      # servers (updaters 2.0.0 to 2.1.0 refused every package for a script's name). Nothing is
+      # installed. Updaters before 2.1.1 have no --check-package: then only the new one checks.
+      - name: Package check by the updaters
+        shell: pwsh
+        working-directory: ws
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $package = (Resolve-Path "releases/LabelPilot-Update-$env:VERSION.lpupdate").Path
+          $updater = Join-Path $env:RUNNER_TEMP 'stage\updater\labelpilot-updater.exe'
+          & $updater --check-package $package
+          if ($LASTEXITCODE -ne 0) { throw "the updater of $env:VERSION refuses its own package" }
+          $tag = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name'
+          if ($LASTEXITCODE -ne 0 -or -not $tag) { throw 'cannot read the latest release' }
+          if ($tag -eq "v$env:VERSION") {
+            Write-Host "::warning::$tag is the latest release itself: no earlier updater to check the package with"
+            exit 0
+          }
+          $old = Join-Path $env:RUNNER_TEMP 'previous'
+          New-Item -ItemType Directory -Force $old | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern 'LabelPilot-Update-*.lpupdate' --dir $old
+          if ($LASTEXITCODE -ne 0) { throw "cannot download the package of $tag" }
+          $oldPackage = @(Get-ChildItem -LiteralPath $old -Filter 'LabelPilot-Update-*.lpupdate')
+          if ($oldPackage.Count -ne 1) { throw "$tag has $($oldPackage.Count) update packages, not one" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $oldUpdater = Join-Path $old 'labelpilot-updater.exe'
+          $zip = [IO.Compression.ZipFile]::OpenRead($oldPackage[0].FullName)
+          try {
+            $entry = $zip.GetEntry('updater/labelpilot-updater.exe')
+            if (-not $entry) { throw "the package of $tag has no updater" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $oldUpdater, $true)
+          } finally {
+            $zip.Dispose()
+          }
+          $answer = (& $oldUpdater --check-package $package 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "updater of ${tag}: $answer"
+            "The updater of $tag accepts this package" >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($answer -match 'usage: labelpilot-updater') {
+            Write-Host "::warning::the updater of $tag has no --check-package (before 2.1.1): only the updater of $env:VERSION checked the package"
+          } else {
+            throw "the updater of $tag (it installs this release on the servers) refuses the package: $answer"
+          }
+          # Its "usage" exit code must not fail the step (Actions ends pwsh with $LASTEXITCODE).
+          exit 0
       # The vendor's sales service reads this file from the release (licence-alerts, hourly)
       # and compares it with the hash every server reports of its own program: a server
       # running a program that no release of its version contains raises an alert there.
