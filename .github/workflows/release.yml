@@ -164,6 +164,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The panel shows «Что нового» in the language of the person who reads it.
+      - name: Release notes in every language of the panel
+        shell: pwsh
+        working-directory: ws
+        run: node native/check-release-notes.mjs "release-notes/$env:VERSION.md"
       - name: Git credentials for cargo
         shell: pwsh
         env:
